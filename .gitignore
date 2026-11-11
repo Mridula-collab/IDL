@@ -1,0 +1,7 @@
+hw4p1-data/
+*.pt
+*.bin
+wandb/
+__pycache__/
+.env
+.ipynb_checkpoints/
