@@ -67,8 +67,11 @@ class LMTrainer(BaseTrainer):
         # TODO: Initialize nn.CrossEntropyLoss. Use label_smoothing from the
         # training config and reduction="sum" so each accumulation cycle can
         # be normalized by its exact token count.
-        self.criterion = NotImplementedError
-        raise NotImplementedError
+        self.criterion = nn.CrossEntropyLoss(
+            label_smoothing=self.config["training"].get("label_smoothing", 0.0),
+            reduction="sum",
+        )
+
 
 
     @staticmethod
@@ -175,9 +178,9 @@ class LMTrainer(BaseTrainer):
         for batch_index, batch in enumerate(dataloader):
             # TODO: Unpack the fixed (inputs, targets) batch and move both
             # tensors to self.device.
-            inputs, targets = NotImplementedError
-            inputs = NotImplementedError
-            targets = NotImplementedError
+            inputs, targets = batch
+            inputs = inputs.to(self.device)
+            targets = targets.to(self.device)
 
             # Forward pass
             with torch.autocast(
@@ -187,11 +190,10 @@ class LMTrainer(BaseTrainer):
             ):
                 # TODO: Run the model. Flatten logits to (B*T, vocab) and
                 # targets to (B*T), then calculate summed cross-entropy.
-                raw_preds, attn_weights = NotImplementedError
-                flat_predictions = NotImplementedError
-                flat_targets = NotImplementedError
-                raw_loss = NotImplementedError
-
+                raw_preds, attn_weights = self.model(inputs)
+                flat_predictions = raw_preds.reshape(-1, raw_preds.size(-1))
+                flat_targets = targets.reshape(-1)
+                raw_loss = self.criterion(flat_predictions, flat_targets)
             # Calculate metrics with raw loss (DO NOT MODIFY THIS)
             batch_tokens = targets.numel()
             total_tokens += batch_tokens
@@ -201,7 +203,7 @@ class LMTrainer(BaseTrainer):
             cycle_start = (batch_index // accumulation_steps) * accumulation_steps
             cycle_size = min(accumulation_steps, num_batches - cycle_start)
             # TODO: Scale raw_loss and backpropagate it.
-            raise NotImplementedError
+            self.scaler.scale(raw_loss).backward()
 
             if attention_snapshot is None:
                 attention_snapshot = self._attention_snapshot(attn_weights)
@@ -216,8 +218,19 @@ class LMTrainer(BaseTrainer):
                 # TODO: Unscale the gradients and divide every existing
                 # gradient by cycle_tokens. Step and update the scaler, then
                 # use _optimizer_step_ran to detect an overflow-skipped step.
-                optimizer_step_ran = NotImplementedError
-                raise NotImplementedError
+                self.scaler.unscale_(self.optimizer)
+                for param in self.model.parameters():
+                    if param.grad is not None:
+                        param.grad.div_(cycle_tokens)
+
+                scale_before_step = self.scaler.get_scale()
+                self.scaler.step(self.optimizer)
+                self.scaler.update()
+                scale_after_step = self.scaler.get_scale()
+                optimizer_step_ran = self._optimizer_step_ran(
+                    scale_before_step, scale_after_step
+                )
+                                
                 # DO NOT MODIFY: count only optimizer updates that AMP did not
                 # skip because of an overflow.
                 if optimizer_step_ran:
@@ -298,14 +311,13 @@ class LMTrainer(BaseTrainer):
             for batch in dataloader:
                 # TODO: Unpack and move the fixed input/target batch, run the
                 # model, flatten logits and targets, and calculate summed loss.
-                inputs, targets = NotImplementedError
-                inputs = NotImplementedError
-                targets = NotImplementedError
-                raw_preds, attn_weights = NotImplementedError
-                flat_predictions = NotImplementedError
-                flat_targets = NotImplementedError
-                loss_sum = NotImplementedError
-                raise NotImplementedError
+                inputs, targets = batch
+                inputs = inputs.to(self.device)
+                targets = targets.to(self.device)
+                raw_preds, attn_weights = self.model(inputs)
+                flat_predictions = raw_preds.reshape(-1, raw_preds.size(-1))
+                flat_targets = targets.reshape(-1)
+                loss_sum = self.criterion(flat_predictions, flat_targets)
 
                 if attention_snapshot is None:
                     attention_snapshot = self._attention_snapshot(attn_weights)
@@ -373,9 +385,9 @@ class LMTrainer(BaseTrainer):
                 train_dataloader.sampler.set_epoch(epoch)
             # TODO: Train for one epoch, validate, and generate from the
             # validation data.
-            train_metrics, train_attention = NotImplementedError
-            val_metrics, val_attention = NotImplementedError
-            gen_results = NotImplementedError
+            train_metrics, train_attention = self._train_epoch(train_dataloader)
+            val_metrics, val_attention = self._validate_epoch(val_dataloader)
+            gen_results = self.generate(val_dataloader)
 
             # Step ReduceLROnPlateau scheduler with validation loss
             if isinstance(
@@ -585,22 +597,32 @@ class LMTrainer(BaseTrainer):
                 effective_top_p = top_p if top_p > 0 else 1.0
                 # TODO: Call generator.generate_sample with the prompts,
                 # temperature, top-k, top-p, repeat penalty, and seed.
-                sequences, scores = NotImplementedError
-                raise NotImplementedError
+                sequences, scores = sequences, scores = generator.generate_sample(
+                    prompts,
+                    temperature=temperature,
+                    top_k=top_k,
+                    top_p=effective_top_p,
+                    repeat_penalty=repeat_penalty,
+                    seed=seed,
+                )
             elif beam_width > 1:
                 # Beam search is not required or graded. If you implement it,
                 # call generate_beam here and select beam 0 below.
-                beam_sequences, beam_scores = NotImplementedError
-                raise NotImplementedError
+                beam_sequences, beam_scores = beam_sequences, beam_scores = generator.generate_beam(
+                    prompts,
+                    beam_width=beam_width,
+                    repeat_penalty=repeat_penalty,
+                )
                 # Take best beam
                 sequences = beam_sequences[:, 0]
                 scores = beam_scores[:, 0]
             else:
                 # TODO: Call generator.generate_greedy with the prompts and
                 # repeat penalty.
-                sequences, scores = NotImplementedError
-                raise NotImplementedError
-
+                sequences, scores = generator.generate_greedy(
+                    prompts,
+                    repeat_penalty=repeat_penalty,
+                )
         # Post-process sequences (trim upto EOS token)
         processed_sequences = generator.post_process_sequence(
             sequences,

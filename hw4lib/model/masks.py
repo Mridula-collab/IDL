@@ -24,7 +24,10 @@ def PadMask(padded_input, input_lengths):
         Boolean mask tensor with shape (N, T).
     """
     # TODO: Implement PadMask
-    raise NotImplementedError # Remove once implemented
+    N, T = padded_input.shape[:2]
+    pos = torch.arange(T, device=padded_input.device)
+    mask = pos.unsqueeze(0) >= input_lengths.unsqueeze(1)
+    return mask
 
 ''' 
 TODO: Implement this function.
@@ -46,5 +49,10 @@ def CausalMask(padded_input):
     Returns:
         Boolean mask tensor with shape (T, T).
     """
-    raise NotImplementedError
+    dim = padded_input.shape[1]
+    mask = torch.triu(
+        torch.ones(dim, dim, dtype=torch.bool, device=padded_input.device),
+        diagonal=1
+    )
+    return mask
 

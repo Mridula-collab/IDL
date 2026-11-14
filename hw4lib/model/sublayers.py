@@ -53,7 +53,14 @@ class SelfAttentionLayer(nn.Module):
 
         if use_rope:
             # Initialize your rotary causal self-attention
-            self.mha = NotImplementedError
+            self.mha = CausalSelfAttention(
+                d_model=d_model,
+                num_heads=num_heads,
+                num_kv_heads=num_kv_heads,
+                max_len=max_len,
+                rope_base=rope_base,
+                dropout=dropout,
+            )
         else:
             # DO NOT MODIFY
             # This is the additive-positional path used by HW4P2 and is not
@@ -65,9 +72,8 @@ class SelfAttentionLayer(nn.Module):
                 batch_first = True
             )
 
-        self.norm = NotImplementedError
-        self.dropout = NotImplementedError
-        raise NotImplementedError
+        self.norm = nn.LayerNorm(d_model)
+        self.dropout = nn.Dropout(dropout)
 
 
     def forward(self, x: torch.Tensor, key_padding_mask: Optional[torch.Tensor] = None, attn_mask: Optional[torch.Tensor] = None) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -82,11 +88,17 @@ class SelfAttentionLayer(nn.Module):
             x (torch.Tensor): Output tensor, shape (batch_size, seq_len, d_model)
             mha_attn_weights (torch.Tensor): Attention weights, shape (batch_size, seq_len, seq_len)   
         '''
+        residual = x
+        x = self.norm(x)
         if self.use_rope:
             # Rotary attention returns three values, not two: the output, the
             # averaged attention weights, and a key/value cache. This path does
             # not cache, so the third value is discarded here.
-            x, mha_attn_weights = NotImplementedError, NotImplementedError
+            x, mha_attn_weights, _ = self.mha(
+                x,
+                key_padding_mask=key_padding_mask,
+                attn_mask=attn_mask,  
+            )
         else:
             # DO NOT MODIFY
             # This is the additive-positional path used by HW4P2 and is not
@@ -100,7 +112,8 @@ class SelfAttentionLayer(nn.Module):
                 attn_mask            = attn_mask,
                 average_attn_weights = True,
             )
-        raise NotImplementedError
+        x = residual + self.dropout(x)
+        return x, mha_attn_weights
 
     def forward_cached(
         self,
@@ -132,26 +145,24 @@ class SelfAttentionLayer(nn.Module):
             raise ValueError("KV caching requires use_rope=True")
 
         # TODO: Save the residual and apply pre-normalization.
-        residual = NotImplementedError
-        normalized = NotImplementedError
+        residual = x
+        normalized = self.norm(x)
 
         # TODO: Call self.mha through forward(..., past_kv=...,
         # use_cache=True). Do not call a nonexistent forward_cached method.
-        attention_output, mha_attn_weights, present_kv = (
-            NotImplementedError,
-            NotImplementedError,
-            NotImplementedError,
+        attention_output, mha_attn_weights, present_kv = self.mha(
+            normalized, past_kv=past_kv, use_cache=True
         )
 
         # TODO: Apply dropout and the residual connection.
-        x = NotImplementedError
+        x = residual + self.dropout(attention_output)
 
         # DO NOT MODIFY: a cached attention call must return cache state.
         if present_kv is None:
             raise RuntimeError("Cached attention did not return a key/value cache")
 
         # TODO: Return x, mha_attn_weights, and present_kv.
-        raise NotImplementedError
+        return x, mha_attn_weights, present_kv
     
 ## -------------------------------------------------------------------------------------------------  
 class FeedForwardLayer(nn.Module):
@@ -183,10 +194,14 @@ class FeedForwardLayer(nn.Module):
             dropout (float): The dropout rate.
         '''
         super().__init__()
-        self.ffn = NotImplementedError
-        self.norm = NotImplementedError
-        self.dropout = NotImplementedError
-        raise NotImplementedError
+        self.ffn = nn.Sequential(
+            nn.Linear(d_model, d_ff),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(d_ff, d_model),
+        )
+        self.norm = nn.LayerNorm(d_model)
+        self.dropout = nn.Dropout(dropout)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         '''
@@ -197,5 +212,8 @@ class FeedForwardLayer(nn.Module):
         Returns:
             x (torch.Tensor): Output tensor, shape (batch_size, seq_len, d_model)
         '''
-        x = NotImplementedError
-        raise NotImplementedError
+        residual = x
+        x = self.norm(x)
+        x = self.ffn(x)
+        x = residual + self.dropout(x)
+        return x

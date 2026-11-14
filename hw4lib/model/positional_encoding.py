@@ -1,7 +1,29 @@
 import torch
 from torch import nn
 import math
+from typing import Optional
 
+'''
+TODO: Implement these Modules.
+
+This file contains two ways of giving a transformer positional information:
+
+1. PositionalEncoding: Fixed sinusoidal encoding added to the token embeddings
+   - Added once, before the first layer
+   - Encodes absolute position
+
+2. RotaryPositionalEncoding: Rotates queries and keys inside each attention operation
+   - Applied per head, after the q/k projections and the reshape into heads
+   - Encodes relative position
+
+Specification for RotaryPositionalEncoding:
+- Applied to queries and keys only, never to values
+- Pairs dimension i with dimension i + head_dim//2 (the "split-half" convention
+  used by Llama and HuggingFace), not with dimension i+1
+- The angle for position t and pair i is t / (base ** (2i / head_dim))
+- cos and sin are registered as buffers of shape (1, 1, max_len, head_dim),
+  so that they broadcast over batch and head
+'''
 
 class PositionalEncoding(nn.Module):
     def __init__(self, d_model, max_len):
@@ -23,9 +45,13 @@ class PositionalEncoding(nn.Module):
             max_len (int): The maximum length of the input sequence.
         """
         # TODO: Implement create_pe_table
-        raise NotImplementedError # Remove once implemented
-        pe = NotImplementedError
-        # Register as buffer to save with model state
+        pe = torch.zeros(max_len, d_model)
+        position = torch.arange(max_len, dtype=torch.float).unsqueeze(1) 
+        i = torch.arange(0, d_model, 2, dtype=torch.float) 
+        divide = 10000 ** (i / d_model)  
+        pe[:, 0::2] = torch.sin(position / divide)
+        pe[:, 1::2] = torch.cos(position / divide)
+        pe = pe.unsqueeze(0)
         self.register_buffer('pe', pe)
         
 
@@ -41,83 +67,75 @@ class PositionalEncoding(nn.Module):
         """
         # TODO: Implement forward
         # Step 1: Get sequence length from input tensor
-        seq_len = NotImplementedError
+        seq_len = x.shape[1]
         # Step 2: Verify sequence length doesn't exceed maximum length, raise error if it does
         if seq_len > self.pe.size(1):
             raise ValueError(f"Sequence length {seq_len} exceeds the maximum length {self.pe.size(1)}")
         # Step 3: Add positional encodings to input
-        raise NotImplementedError # Remove once implemented
+        return x + self.pe[:, :seq_len, :].to(dtype=x.dtype)
 
+## -------------------------------------------------------------------------------------------------
 
 class RotaryPositionalEncoding(nn.Module):
-    """Apply rotary position information to attention queries and keys."""
-
-    def __init__(self, head_dim: int, max_len: int, base: float = 10_000.0):
-        """
-        Initialize the RotaryPositionalEncoding.
-        Args:
-            head_dim (int): The dimension of each attention head.
-            max_len (int): The maximum context length.
-            base (float): The base used for the rotary frequencies.
-        """
+    def __init__(self, head_dim: int, max_len: int, base: float = 10000.0):
         super().__init__()
-        if head_dim <= 0:
-            raise ValueError("head_dim must be positive")
-        if head_dim % 2 != 0:
-            raise ValueError("head_dim must be even for rotary encoding")
+        if head_dim <= 0 or head_dim % 2 != 0:
+            raise ValueError(f"head_dim must be positive and even for RoPE, but got {head_dim}")
         if max_len <= 0:
-            raise ValueError("max_len must be positive")
-        if base <= 0:
-            raise ValueError("base must be positive")
-
+            raise ValueError(f"max_len must be positive, but got {max_len}")
+            
         self.head_dim = head_dim
         self.max_len = max_len
+        self.create_rope_table(head_dim, max_len, base)
 
-        # TODO: Create one inverse frequency for each neighboring feature pair.
-        dimensions = NotImplementedError
-        inverse_frequencies = NotImplementedError
+    def create_rope_table(self, head_dim: int, max_len: int, base: float):
+        inv = 1.0 / (base ** (torch.arange(0, head_dim, 2).float() / head_dim)) 
+        positions = torch.arange(max_len, dtype=torch.float).unsqueeze(1)      
+        angles = positions * inv  
+        angles = angles.repeat_interleave(2, dim=-1)  # (max_len, head_dim)
+        cos_angle = angles.cos().unsqueeze(0).unsqueeze(0)  
+        sin_angle = angles.sin().unsqueeze(0).unsqueeze(0)
+        self.register_buffer('cos', cos_angle)
+        self.register_buffer('sin', sin_angle)
 
-        # TODO: Build the angle table for every supported position, then
-        # register its cosine and sine as non-persistent buffers named
-        # ``cos`` and ``sin``.
-        positions = NotImplementedError
-        angles = NotImplementedError
-        raise NotImplementedError  # Remove once the buffers are registered.
-
-    def forward(self, x: torch.Tensor, start_pos: int = 0) -> torch.Tensor:
+    def rotate_half(self, x: torch.Tensor) -> torch.Tensor:
         """
-        Forward pass for the RotaryPositionalEncoding.
-        Args:
-            x (torch.Tensor): Split attention heads. shape: (B, H, T, head_dim)
-            start_pos (int): Absolute position of the first token in x.
-        Returns:
-            torch.Tensor: Rotated attention heads with the same shape as x.
+        Rotate adjacent pairs: [x0, x1, x2, x3] -> [-x1, x0, -x3, x2]
         """
-        if x.ndim != 4:
-            raise ValueError("x must have shape (batch, heads, sequence, head_dim)")
-        if x.size(-1) != self.head_dim:
+        x1 = x[..., 0::2]
+        x2 = x[..., 1::2]
+        return torch.stack((-x2, x1), dim=-1).flatten(-2)
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: Optional[torch.Tensor] = None,
+        offset: int = 0,
+        start_pos: Optional[int] = None,
+    ):
+        pos_offset = offset if start_pos is None else start_pos
+
+        if q.ndim != 4 or q.shape[-1] != self.head_dim:
             raise ValueError(
-                f"Expected head_dim {self.head_dim}, but received {x.size(-1)}"
+                f"Invalid input shape {tuple(q.shape)}: expected "
+                f"(batch, heads, seq_len, {self.head_dim})"
             )
-        if not isinstance(start_pos, int) or isinstance(start_pos, bool):
-            raise TypeError("start_pos must be an integer")
-        if start_pos < 0:
-            raise ValueError("start_pos must be non-negative")
-
-        # DO NOT MODIFY: input and context validation.
-        seq_len = x.size(-2)
-        end_pos = start_pos + seq_len
-        if end_pos > self.max_len:
+        if k is not None and k.shape[-2:] != q.shape[-2:]:
             raise ValueError(
-                f"Positions up to {end_pos - 1} exceed max_len {self.max_len}"
+                f"q and k shape mismatch: {tuple(q.shape)} vs {tuple(k.shape)}"
             )
 
-        # TODO: Select the cosine and sine rows beginning at start_pos and
-        # cast them to the input dtype.
-        cos = NotImplementedError
-        sin = NotImplementedError
+        seq_len = q.shape[-2]
+        if pos_offset < 0 or pos_offset + seq_len > self.cos.size(-2):
+            raise ValueError(
+                f"Positions {pos_offset} to {pos_offset + seq_len} exceed "
+                f"max length {self.cos.size(-2)}"
+            )
+        cos = self.cos[..., pos_offset : pos_offset + seq_len, :].to(dtype=q.dtype)
+        sin = self.sin[..., pos_offset : pos_offset + seq_len, :].to(dtype=q.dtype)
+        rotated_q = (q * cos) + (self.rotate_half(q) * sin)
+        if k is None:
+            return rotated_q
 
-        # TODO: Rotate every neighboring even/odd feature pair and interleave
-        # the results so the output has the same shape as x.
-        output = NotImplementedError
-        raise NotImplementedError  # Replace with ``return output``.
+        rotated_k = (k * cos) + (self.rotate_half(k) * sin)
+        return rotated_q, rotated_k

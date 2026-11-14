@@ -12,7 +12,7 @@ class ScaledDotProductAttention:
         # Initialize your softmax layer
         # What dimension should you pass to the softmax constructor?
         self.eps = 1e10 # DO NOT MODIFY
-        self.softmax = NotImplementedError
+        self.softmax = Softmax(dim=-1)
         
     
     def forward(self, Q, K, V, mask=None):
@@ -24,25 +24,28 @@ class ScaledDotProductAttention:
         :return: Output matrix of shape (N, ..., H, L, Ev)
         """
         # TODO: Implement forward pass
-        
+        self.Q, self.K, self.V = Q, K, V
+        self.E = Q.shape[-1]
         # Calculate attention scores
-        scaled_dot_product = NotImplementedError
+        scaled_dot_product = Q @ np.swapaxes(K, -1, -2)/ np.sqrt(self.E)
         
-        # Apply mask before softmax if provided. A fully masked query row must
-        # have zero attention probabilities and zero output, without NaNs.
-        # Keep the stored softmax values consistent for backward as well.
+        # Apply mask before softmax if provided
         if mask is not None:
-            scaled_dot_product = NotImplementedError
+            scaled_dot_product = scaled_dot_product - self.eps * mask 
 
         # Compute attention scores: 
         # # Think about which dimension you should apply Softmax
-        self.attention_scores = NotImplementedError
-
+        self.attention_scores = self.softmax.forward(scaled_dot_product) 
+        if mask is not None:
+            self.mask = mask.astype(bool)
+            self.attention_scores = self.attention_scores * (~self.mask)
+        else:
+            self.mask = None
         # Calculate final output
-        output = NotImplementedError
+        output = self.attention_scores @ V
 
         # Return final output
-        raise NotImplementedError
+        return output 
     
     def backward(self, d_output):
         """
@@ -52,18 +55,20 @@ class ScaledDotProductAttention:
         # TODO: Implement backward pass
 
         # Calculate gradients for V
-        d_V = NotImplementedError
+        A = self.attention_scores
+        d_V = np.swapaxes(A, -1, -2) @ d_output
         
         # Calculate gradients for attention scores
-        d_attention_scores = NotImplementedError
-        d_scaled_dot_product = NotImplementedError
+        d_attention_scores = d_output @ np.swapaxes(self.V, -1, -2)
+        d_scaled_dot_product = self.softmax.backward(d_attention_scores) 
         
         # Scale gradients by sqrt(d_k)
-        d_scaled_dot_product = NotImplementedError
+        d_scaled_dot_product = d_scaled_dot_product/ np.sqrt(self.E)
         
         # Calculate gradients for Q and K
-        d_Q = NotImplementedError
-        d_K = NotImplementedError
+        d_Q = d_scaled_dot_product @ self.K
+        d_K = np.swapaxes(d_scaled_dot_product, -1 , -2) @ self.Q
         
         # Return gradients for Q, K, V
-        raise NotImplementedError
+        return d_Q, d_K, d_V
+

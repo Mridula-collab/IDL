@@ -82,14 +82,25 @@ class DecoderOnlyTransformer(nn.Module):
         # dropout, layer norm, and final linear layer. Pass use_rope, max_len,
         # self.num_kv_heads, and rope_base into every decoder layer so the
         # model-level head configuration matches CausalSelfAttention exactly.
-        self.dec_layers     = NotImplementedError # ModuleList of decoder layers
-        self.target_embedding       = NotImplementedError 
-        self.positional_encoding    = NotImplementedError 
-        self.final_linear           = NotImplementedError 
-        self.dropout                = NotImplementedError 
-        self.norm                   = NotImplementedError # Layer norm
+        self.dec_layers = nn.ModuleList([
+            SelfAttentionDecoderLayer(
+                d_model=d_model,
+                num_heads=num_heads,
+                d_ff=d_ff,
+                dropout=dropout,
+                max_len=max_len,
+                use_rope=use_rope,
+                num_kv_heads=self.num_kv_heads,
+                rope_base=rope_base,
+            )
+            for _ in range(num_layers)
+        ])
 
-        raise NotImplementedError # Remove once implemented
+        self.target_embedding = nn.Embedding(num_classes, d_model)
+        self.positional_encoding = PositionalEncoding(d_model, max_len)
+        self.final_linear = nn.Linear(d_model, num_classes)
+        self.dropout = nn.Dropout(dropout)
+        self.norm = nn.LayerNorm(d_model)
 
         # DO NOT MODIFY
         self.apply(self._initialize_module)
@@ -213,15 +224,21 @@ class DecoderOnlyTransformer(nn.Module):
         # TODO: Create padding mask for padded_targets on the same device as the input (use PadMask)
         pad_mask_dec = None
         if target_lengths is not None:
-            pad_mask_dec = NotImplementedError
+            pad_mask_dec = PadMask(padded_targets, target_lengths)
+
         
         # TODO: The additive-position path uses CausalMask. Rotary attention
         # constructs its own cache-aware rectangular causal mask.
-        causal_mask = NotImplementedError
+        causal_mask = None
+        if not self.use_rope:
+            causal_mask = CausalMask(padded_targets)
 
         # TODO: Apply embedding and dropout. Apply additive positional
         # encoding only when use_rope is False; RoPE runs inside attention.
-        x = NotImplementedError
+        x = self.target_embedding(padded_targets)
+        if not self.use_rope:
+            x = self.positional_encoding(x)
+        x = self.dropout(x)
 
         # TODO: Pass through decoder layers and save attention
         runnint_att = {}
@@ -230,14 +247,18 @@ class DecoderOnlyTransformer(nn.Module):
             if self.training and self.layer_drop_rate > 0 and random.random() < self.layer_drop_rate:
                 continue
             
-            x, attention = NotImplementedError, NotImplementedError
+            x, attention = self.dec_layers[i](
+                x,
+                key_padding_mask=pad_mask_dec,
+                attn_mask=causal_mask,
+            )
             runnint_att['layer{}_dec_self'.format(i + 1)] = attention
 
         # TODO: Final normalization and projection for next character prediction
-        seq_out = NotImplementedError
+        seq_out = self.final_linear(self.norm(x))
         
         # TODO: Return the output sequence and running attention weights
-        raise NotImplementedError
+        return seq_out, runnint_att
     
     def score(self, batch_prompts: torch.Tensor) -> torch.Tensor:
         '''
@@ -292,7 +313,8 @@ class DecoderOnlyTransformer(nn.Module):
 
         # TODO: Embed and drop out only padded_targets (the new chunk). RoPE
         # obtains absolute positions from each layer's cache length.
-        x = NotImplementedError
+        x = self.target_embedding(padded_targets)
+        x = self.dropout(x)
 
         # TODO: Select the matching cache for every decoder layer, call
         # layer.forward_cached, collect attention weights, and append the
@@ -307,10 +329,8 @@ class DecoderOnlyTransformer(nn.Module):
         for layer_index, (layer, layer_cache) in enumerate(
             zip(self.dec_layers, layer_caches)
         ):
-            x, attention, present_kv = (
-                NotImplementedError,
-                NotImplementedError,
-                NotImplementedError,
+            x, attention, present_kv = layer.forward_cached(
+                x, layer_cache
             )
             running_att[f"layer{layer_index + 1}_dec_self"] = attention
             present_key_values.append(present_kv)
@@ -318,9 +338,9 @@ class DecoderOnlyTransformer(nn.Module):
         # TODO: Apply final normalization and vocabulary projection to the
         # new positions, convert present_key_values to a tuple, and return all
         # three values.
-        logits = NotImplementedError
-        present = NotImplementedError
-        raise NotImplementedError
+        logits = self.final_linear(self.norm(x))
+        present = tuple(present_key_values)
+        return logits, running_att, present
 
     def score_cached(
         self,
@@ -330,10 +350,8 @@ class DecoderOnlyTransformer(nn.Module):
         '''TODO: Return next-token logits and the extended model cache.'''
         # TODO: Call forward_cached, select logits[:, -1, :], and return it
         # together with the updated cache.
-        logits, _, present_key_values = (
-            NotImplementedError,
-            NotImplementedError,
-            NotImplementedError,
+        logits, _, present_key_values = self.forward_cached(
+            padded_targets, past_key_values
         )
-        next_token_logits = NotImplementedError
-        raise NotImplementedError
+        next_token_logits = logits[:, -1, :]
+        return next_token_logits, present_key_values

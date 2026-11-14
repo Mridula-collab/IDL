@@ -195,7 +195,27 @@ class SequenceGenerator:
           not by removing them from the tensor, so the shape never changes.
         '''
         # TODO: Scale by temperature, apply top-k, then apply top-p.
-        raise NotImplementedError
+        filtered_logits = logits / temperature
+        if top_k > 0:
+            k = min(top_k, filtered_logits.size(-1))
+            threshold = torch.topk(filtered_logits, k, dim=-1).values[..., -1, None]
+            filtered_logits = filtered_logits.masked_fill(filtered_logits < threshold, float("-inf"))
+
+        if top_p < 1.0:
+            sorted_logits, sorted_indices = torch.sort(
+                filtered_logits, descending=True, dim=-1
+            )
+            sorted = torch.softmax(sorted_logits, dim=-1)
+            cum_probs = torch.cumsum(sorted, dim=-1)
+            ignore_sorted = cum_probs > top_p
+            ignore_sorted[..., 1:] = ignore_sorted[..., :-1].clone()
+            ignore_sorted[..., 0] = False
+            remove = torch.zeros_like(ignore_sorted).scatter(
+                dim=-1, index=sorted_indices, src=ignore_sorted
+            )
+            filtered_logits = filtered_logits.masked_fill(remove, float("-inf"))
+        return filtered_logits
+
 
     def generate_greedy(
             self,
@@ -223,7 +243,31 @@ class SequenceGenerator:
         # TODO: Implement greedy search.
         # When cache_score_fn is provided, prefill it with the complete prompt,
         # then pass only the newest generated token on later decoding steps.
-        raise NotImplementedError  # Remove once implemented
+        batch_size = x.size(0)
+        scores = torch.zeros(batch_size, device=x.device)
+        finished = torch.zeros(batch_size, dtype=torch.bool, device=x.device)
+        cache = None
+        cache_input = x
+
+        for _ in range(self.max_length - x.size(1)):
+            if finished.all():
+                break
+            next_logits, cache = self._score_next(x, cache_input, cache)
+            next_logits = self._apply_repeat_penalty(next_logits, x, repeat_penalty)
+            log_probs = torch.log_softmax(next_logits, dim=-1)
+            next_tokens = torch.argmax(log_probs, dim=-1)
+            next_tokens = torch.where(
+                finished,
+                torch.full_like(next_tokens, self.tokenizer.eos_id),
+                next_tokens,
+            )
+            token_src = log_probs.gather(1, next_tokens.unsqueeze(1)).squeeze(1)
+            scores = torch.where(finished, scores, scores + token_src)
+            x = torch.cat([x, next_tokens.unsqueeze(1)], dim=1)
+            cache_input = next_tokens.unsqueeze(1)
+            finished = finished | (next_tokens == self.tokenizer.eos_id)
+
+        return x, scores
 
     def generate_beam(
             self,
@@ -258,7 +302,24 @@ class SequenceGenerator:
             raise ValueError("repeat_penalty must be > 0")
 
         # TODO: Implement beam search if you choose to.
-        raise NotImplementedError
+        batch_size = x.size(0)
+        vocab_size = self.tokenizer.vocab_size
+        sequences = x.unsqueeze(1).expand(
+            -1, beam_width, -1
+        ).clone()
+
+        scores = torch.full(
+            (batch_size, beam_width),
+            float("-inf"),
+            device=x.device,
+        )
+        scores[:, 0] = 0.0
+
+        finished = torch.zeros(
+            (batch_size, beam_width),
+            dtype=torch.bool,
+            device=x.device,
+        )
 
     def generate_sample(
             self,
@@ -333,7 +394,9 @@ class SequenceGenerator:
             )
 
             # TODO: Filter logits and compute log-probabilities and probabilities.
-            raise NotImplementedError
+            filtered_logits = self._filter_logits(next_scores, temperature, top_k, top_p)
+            log_probs = torch.log_softmax(filtered_logits, dim=-1)
+            probs = torch.exp(log_probs)
 
             # Draw from the filtered probability distribution (DO NOT MODIFY)
             next_tokens = torch.multinomial(
@@ -362,7 +425,7 @@ class SequenceGenerator:
             finished = finished | is_eos
 
         # TODO: Return the generated sequences and scores.
-        raise NotImplementedError
+        return x, scores
 
     @staticmethod
     def post_process_sequence(

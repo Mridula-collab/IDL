@@ -148,7 +148,11 @@ class LMDataset(Dataset):
             # TODO: Count the windows in this shard. A next-token example
             # needs context_length + 1 token IDs, and a window must never
             # cross a shard boundary.
-            num_windows = NotImplementedError
+            window_len = self.context_length + 1
+            if num_tokens < window_len:
+                num_windows = 0
+            else:
+                num_windows = (num_tokens - window_len) // self.stride + 1
 
             # Build prefix sums for mapping global indices to shards
             self.windows_per_shard.append(num_windows)
@@ -157,7 +161,7 @@ class LMDataset(Dataset):
 
 
         # TODO: Store the number of valid windows in the dataset.
-        self.length = NotImplementedError
+        self.length = cumulative_windows
 
         # Initialize the lazy memory-map cache
         self._mmap_cache: dict[int, np.memmap] = {}
@@ -180,7 +184,7 @@ class LMDataset(Dataset):
             Number of examples.
         """
         # TODO: Return the number of fixed-window examples.
-        raise NotImplementedError
+        return self.length
 
     def _get_shard(self, shard_index: int) -> np.memmap:
         """Open a shard lazily and reuse its memory map.
@@ -193,7 +197,14 @@ class LMDataset(Dataset):
         """
         # TODO: Open the selected shard as a read-only np.memmap on first
         # access, cache it in self._mmap_cache, and return it.
-        raise NotImplementedError
+        if shard_index not in self._mmap_cache:
+            self._mmap_cache[shard_index] = np.memmap(
+                self.shard_paths[shard_index],
+                dtype=SHARD_DTYPE,
+                mode="r",   
+                shape=(self.shard_lengths[shard_index],),
+            )
+        return self._mmap_cache[shard_index]
 
     def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Read one next-token training example.
@@ -217,22 +228,22 @@ class LMDataset(Dataset):
 
         # TODO: Use cumulative_windows and bisect_right to find the shard,
         # local window index, and [start:stop] token range for this example.
-        shard_index = NotImplementedError
-        previous_windows = NotImplementedError
-        local_index = NotImplementedError
-        start = NotImplementedError
-        stop = NotImplementedError
+        shard_index = bisect_right(self.cumulative_windows, index)
+        previous_windows = self.cumulative_windows[shard_index - 1] if shard_index > 0 else 0
+        local_index = index - previous_windows
+        start = local_index * self.stride
+        stop = start + self.context_length + 1
 
         # TODO: Read context_length + 1 contiguous IDs from the selected
         # memory-mapped shard and copy them into an int64 NumPy array.
-        shard = NotImplementedError
-        window_array = NotImplementedError
+        shard = self._get_shard(shard_index)
+        window_array = np.array(shard[start:stop], dtype=np.int64, copy=True)
         # TODO: Convert the window to a torch.long tensor. Return its first
         # context_length tokens as inputs and its one-position shift as targets.
-        window = NotImplementedError
-        inputs = NotImplementedError
-        targets = NotImplementedError
-        raise NotImplementedError
+        window = torch.tensor(window_array, dtype=torch.long)
+        inputs = window[:-1]
+        targets = window[1:]
+        return inputs, targets
 
     def collate_fn(
         self,
@@ -250,10 +261,10 @@ class LMDataset(Dataset):
         # TODO: Unzip the input/target pairs and stack each group along the
         # batch dimension. The default PyTorch collator should produce the
         # same two tensors.
-        inputs, targets = NotImplementedError
-        batched_inputs = NotImplementedError
-        batched_targets = NotImplementedError
-        raise NotImplementedError
+        inputs, targets = zip(*batch)
+        batched_inputs = torch.stack(inputs)    
+        batched_targets = torch.stack(targets) 
+        return batched_inputs, batched_targets
 
     def get_avg_chars_per_token(self) -> float:
         """Return source characters per serialized LM token.

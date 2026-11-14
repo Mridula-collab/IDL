@@ -64,7 +64,16 @@ class SelfAttentionDecoderLayer(nn.Module):
         # TODO: Implement __init__
        
         # TODO: Initialize the sublayers      
-        raise NotImplementedError # Remove once implemented
+        self.self_attn = SelfAttentionLayer(
+            d_model=d_model,
+            num_heads=num_heads,
+            dropout=dropout,
+            use_rope=use_rope,
+            max_len=max_len,
+            num_kv_heads=num_kv_heads,
+            rope_base=rope_base,
+        )
+        self.ffn = FeedForwardLayer(d_model=d_model, d_ff=d_ff, dropout=dropout)
 
     def forward(self, x: torch.Tensor, key_padding_mask: Optional[torch.Tensor] = None, attn_mask: Optional[torch.Tensor] = None) -> Tuple[torch.Tensor, torch.Tensor]:
         '''
@@ -82,7 +91,11 @@ class SelfAttentionDecoderLayer(nn.Module):
 
 
         # TODO: Return the output tensor and attention weights
-        raise NotImplementedError # Remove once implemented
+        x, mha_attn_weights = self.self_attn(
+            x, key_padding_mask=key_padding_mask, attn_mask=attn_mask
+        )
+        x = self.ffn(x)
+        return x, mha_attn_weights
 
     def forward_cached(
         self,
@@ -104,15 +117,13 @@ class SelfAttentionDecoderLayer(nn.Module):
             Updated states, attention weights, and the extended compact cache.
         '''
         # TODO: Run cached self-attention and collect present_kv.
-        x, mha_attn_weights, present_kv = (
-            NotImplementedError,
-            NotImplementedError,
-            NotImplementedError,
+        x, mha_attn_weights, present_kv = self.self_attn.forward_cached(
+            x, past_kv=past_kv
         )
 
         # TODO: Apply the feed-forward sublayer to the new positions.
-        x = NotImplementedError
+        x = self.ffn(x)
 
         # TODO: Return x, mha_attn_weights, and present_kv.
-        raise NotImplementedError
+        return x, mha_attn_weights, present_kv
 ## -------------------------------------------------------------------------------------------------
