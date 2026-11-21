@@ -25,7 +25,10 @@ class SFTTrainer(BaseTrainer):
         self.amp_enabled = bool(config["training"].get("amp", True)) and torch.device(self.device).type == "cuda"
         self.scaler = torch.amp.GradScaler("cuda", enabled=self.amp_enabled)
         # TODO: Use summed cross-entropy, ignoring labels equal to -100.
-        self.criterion = None  # TODO
+        self.criterion = nn.CrossEntropyLoss(
+            ignore_index=-100,
+            reduction="sum"
+        )
 
     def _init_experiment(self, run_name, config_file):
         """Provided: use a new output directory, or explicitly resume an existing run."""
@@ -120,13 +123,89 @@ class SFTTrainer(BaseTrainer):
         # Provided: keep this call when implementing the training loop.
         self._bind_model_to_active_wandb()
         # TODO: Implement one training epoch using the instructions above.
-        raise NotImplementedError("Complete _train_epoch")
+        num_batches = len(dataloader)
+        if num_batches == 0:
+            raise ValueError("Training dataloader must contain at least one batch")
+
+        accumulation_steps = self.config["training"].get(
+            "gradient_accumulation_steps", 1
+        )
+
+        self.model.train()
+        self.optimizer.zero_grad()
+
+        total_loss = 0.0
+        total_tokens = 0
+        cycle_tokens = 0
+        device_type = torch.device(self.device).type
+
+        for batch_idx, batch in enumerate(tqdm(dataloader)):
+            inputs, labels, count = self._batch(batch)
+            with torch.autocast(
+                device_type=device_type,
+                dtype=torch.float16,
+                enabled=self.amp_enabled
+            ):
+                logits, _ = self.model(inputs)
+                loss = self.criterion(
+                    logits.reshape(-1, logits.size(-1)),
+                    labels.reshape(-1)
+                )
+
+            self.scaler.scale(loss).backward()
+            total_loss += loss.item()
+            total_tokens += count
+            cycle_tokens += count
+            should_step = (
+                (batch_idx + 1) % accumulation_steps == 0
+                or batch_idx + 1 == num_batches
+            )
+            if should_step:
+                self.scaler.unscale_(self.optimizer)
+                for param in self.model.parameters():
+                    if param.grad is not None:
+                        param.grad.div_(cycle_tokens)
+
+                torch.nn.utils.clip_grad_norm_(
+                    self.model.parameters(),
+                    self.config["training"].get("grad_clip", 1.0)
+                )
+                scale_before = self.scaler.get_scale()
+                self.scaler.step(self.optimizer)
+                self.scaler.update()
+                scale_after = self.scaler.get_scale()
+                step_ran = scale_after >= scale_before
+                if step_ran:
+                    self.global_optimizer_step += 1
+                    if self.scheduler is not None and not isinstance(
+                        self.scheduler,
+                        torch.optim.lr_scheduler.ReduceLROnPlateau
+                    ):
+                        self.scheduler.step()
+                self.optimizer.zero_grad()
+                cycle_tokens = 0
+
+        return self._metrics(total_loss, total_tokens)
 
     @torch.inference_mode()
     def _validate_epoch(self, dataloader):
         """Compute response CE from total NLL / total supervised tokens."""
         # TODO: Evaluate without gradients; exclude prompt and padding targets.
-        raise NotImplementedError("Complete _validate_epoch")
+        self.model.eval()
+        total_loss = 0.0
+        total_tokens = 0
+        for batch in tqdm(dataloader):
+            inputs, labels, count = self._batch(batch)
+            logits, _ = self.model(inputs)
+
+            loss = self.criterion(
+                logits.reshape(-1, logits.size(-1)),
+                labels.reshape(-1)
+            )
+            total_loss += loss.item()
+            total_tokens += count
+
+        return self._metrics(total_loss, total_tokens)
 
     @torch.inference_mode()
     def generate(self, records):
@@ -136,7 +215,44 @@ class SFTTrainer(BaseTrainer):
         Limit total context and stop at generated EOS, excluding prompt text.
         """
         # TODO: Use SequenceGenerator and the model's score/score_cached methods.
-        raise NotImplementedError("Complete generate")
+        self.model.eval()
+        cache_score_fn = (
+            self.model.score_cached
+            if getattr(self.model, "use_rope", False)
+            else None
+        )
+        generator = SequenceGenerator(
+            score_fn=self.model.score,
+            tokenizer=self.tokenizer,
+            max_length=self.model.max_len,
+            device=self.device,
+            cache_score_fn=cache_score_fn,
+        )
+        predictions = []
+        for record in records:
+            prompt = format_webnlg_prompt(record["triples"])
+            prompt_ids = self.tokenizer.encode(prompt)
+            if not prompt_ids:
+                raise ValueError("Prompt must contain tokens")
+            if len(prompt_ids) >= self.model.max_len:
+                raise ValueError("Prompt leaves no room for generation")
+
+            input_ids = torch.tensor(
+                [prompt_ids],
+                dtype=torch.long,
+                device=self.device,
+            )
+
+            sequences, _ = generator.generate_greedy(input_ids)
+            response_ids = sequences[0, len(prompt_ids):]
+
+            eos_positions = (response_ids == self.tokenizer.eos_id).nonzero()
+            if len(eos_positions) > 0:
+                response_ids = response_ids[:eos_positions[0].item()]
+            response = self.tokenizer.decode(response_ids.tolist())
+            predictions.append(response)
+
+        return predictions
 
     def evaluate(self, dataloader, records=None):
         """Provided: combine teacher-forced response loss with generated-text metrics."""
@@ -155,4 +271,37 @@ class SFTTrainer(BaseTrainer):
         Log token loss and generation scores as different quantities.
         """
         # TODO: Run training/evaluation, update best Kaggle score, log, and save checkpoints.
-        raise NotImplementedError("Complete train")
+        if self.optimizer is None:
+            raise ValueError("Optimizer is not initialized")
+        epochs = self.config["training"]["epochs"]
+
+        for epoch in range(self.current_epoch, epochs):
+            if hasattr(train_dataloader.sampler, "set_epoch"):
+                train_dataloader.sampler.set_epoch(epoch)
+
+            train_metrics = self._train_epoch(train_dataloader)
+            val_metrics = self.evaluate(
+                val_dataloader,
+                dev_records
+            )
+            if isinstance(
+                self.scheduler,
+                torch.optim.lr_scheduler.ReduceLROnPlateau
+            ):
+                self.scheduler.step(val_metrics["response_ce"])
+
+            metrics = {
+                "train": train_metrics,
+                "val": val_metrics
+            }
+
+            self._log_metrics(metrics, epoch)
+            is_best = (
+                val_metrics["kaggle_score"] > self.best_metric
+            )
+            if is_best:
+                self.best_metric = val_metrics["kaggle_score"]
+            self.current_epoch = epoch + 1
+            self.save_checkpoint("last.pth")
+            if is_best:
+                self.save_checkpoint("best.pth")

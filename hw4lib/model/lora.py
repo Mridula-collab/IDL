@@ -24,11 +24,28 @@ class LoRALinear(nn.Module):
         self.dropout = nn.Dropout(dropout)
         # TODO: Create trainable A and B on the base weight's device and dtype.
         # Initialize A, zero B, and freeze the original projection.
-        raise NotImplementedError("Complete LoRALinear.__init__")
+        # Create A and B on same device and dtype as base.weight
+        self.lora_A = nn.Parameter(
+            torch.empty(rank, base.in_features,
+                        device=base.weight.device,
+                        dtype=base.weight.dtype)
+        )
+
+        self.lora_B = nn.Parameter(
+            torch.zeros(base.out_features, rank,
+                        device=base.weight.device,
+                        dtype=base.weight.dtype)
+        )
+        nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
+        for param in self.base.parameters():
+            param.requires_grad = False
 
     def forward(self, x):
         # TODO: Add the scaled low-rank update to the original linear output.
-        raise NotImplementedError("Complete LoRALinear.forward")
+        output = self.base(x)
+        lora_output = self.dropout(x) @ self.lora_A.T
+        lora_output = lora_output @ self.lora_B.T
+        return output + (self.alpha / self.rank) * lora_output
 
 
 def inject_lora(model, *, rank, alpha, dropout, targets=("q_proj", "v_proj")):
@@ -40,7 +57,28 @@ def inject_lora(model, *, rank, alpha, dropout, targets=("q_proj", "v_proj")):
         raise ValueError("LoRA is already installed")
     # TODO: Find nn.Linear leaves whose names match targets; reject any unmatched target.
     # Build replacements before modifying the model. Freeze base parameters.
-    raise NotImplementedError("Complete inject_lora")
+    replacements = {}
+    matched = set()
+
+    for name, module in model.named_modules():
+        if isinstance(module, nn.Linear):
+            for target in targets:
+                if name.endswith(target):
+                    replacements[name] = LoRALinear(
+                        module, rank, alpha, dropout
+                    )
+                    matched.add(target)
+    missing = set(targets) - matched
+    if missing:
+        raise ValueError(f"No layers found for targets: {missing}")
+    for name, replacement in replacements.items():
+        parent_name, _, child_name = name.rpartition(".")
+        parent = model.get_submodule(parent_name) if parent_name else model
+        setattr(parent, child_name, replacement)
+    for name, param in model.named_parameters():
+        param.requires_grad = "lora_A" in name or "lora_B" in name
+
+    return list(replacements.keys())
 
 
 def _adapter_config(model):
